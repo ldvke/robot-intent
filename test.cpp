@@ -115,6 +115,14 @@ int main(int argc, char** argv) {
                && arrange(line, History::none) == "[goal] sofa 20.6 r20 [see] none [bat] 87 > [nav]", "history can be moved to the end or removed");
     }
 
+    {
+        const std::string line = "[past] blk=1 [did] go6,hit [was] p 0.7 r30 [goal] sofa 20.6 r20 [see] none [lid] f0.5 l6.6 r0.6 b3.6 [bat] 7 [heard] stop! > [nav]";
+        const std::string quiet = "[goal] sofa 20.6 r20 [see] none [lid] f0.5 l6.6 r0.6 b3.6 > [nav]";
+        report(arrange(line, History::fixed) == "007 f0.5 l6.6 r0.6 b3.6 [goal] sofa 20.6 r20 [heard] stop! [see] none [was] p 0.7 r30 [past] blk=1 [did] go6,hit > [nav]"
+               && arrange(line, History::fixed_none) == "007 f0.5 l6.6 r0.6 b3.6 [goal] sofa 20.6 r20 [heard] stop! [see] none > [nav]"
+               && arrange(quiet, History::fixed) == "099 f0.5 l6.6 r0.6 b3.6 [goal] sofa 20.6 r20 [see] none > [nav]", "battery, lidar and goal always start at the same letter");
+    }
+
     // 4. Speed: a prompt of 166 letters, then 90 more
     {
         const std::vector<std::size_t> prompt = random_ids(166);

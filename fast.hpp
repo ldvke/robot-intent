@@ -5,19 +5,47 @@
 #include "core.hpp"
 #include "sim.hpp"
 
+#include <map>
+
 // Same alphabet as make_vocab(stories + robot_chars): the simulator's letters plus newline. test.cpp checks it.
 inline std::string robot_vocab() { return make_vocab(std::string(sim::ALLOWED) + "\n"); }
 
-inline constexpr std::size_t MAX_LENGTH = 256, SIZE = 128, BLOCKS = 4; // the overnight model
+inline constexpr std::size_t MAX_LENGTH = 256, SIZE = 128, BLOCKS = 4; // must match the saved weights
 
-// How the model sees the input. The simulator and robot.txt always use the full line from spec.md.
-//   full   as written: history first. The goal, camera and lidar move around as the history grows.
-//   last   same text, history moved to the end, so the goal always starts at the first letter.
-//   none   no history at all: the baseline.
-enum class History { full, last, none };
+// How the model sees the input. The simulator and robot.txt always use the full line.
+//   full        as written: history first. The goal, camera and lidar move around as the history grows.
+//   last        same text, history moved to the end, so the goal always starts at the first letter.
+//   none        no history at all.
+//   fixed       battery (3 digits) and lidar first, so they and the goal are at the same place in every line; history last.
+//   fixed_none  the same without history: the baseline for fixed.
+enum class History { full, last, none, fixed, fixed_none };
+
+// "048 f2.5 l5.9 r1.9 b0.8 [goal] door 17.2 l100 [heard] stop! ... [did] go8 >"
+inline std::string arrange_fixed(const std::string& input, bool history) {
+    const std::size_t gt = input.find('>');
+    if (gt == std::string::npos) return input;
+    std::map<std::string, std::string> part; // tag -> " text "
+    for (std::size_t at = input.find('['); at < gt;) {
+        const std::size_t close = input.find(']', at), next = std::min(input.find('[', at + 1), gt);
+        if (close > next) return input;
+        part[input.substr(at + 1, close - at - 1)] = input.substr(close + 1, next - close - 1);
+        at = next;
+    }
+    if (!part.contains("lid") || !part.contains("goal")) return input;
+    std::string battery = "99"; // left out of the line only when it is not low
+    if (part.contains("bat")) {
+        battery.clear();
+        for (const char c : part["bat"]) if (c != ' ') battery += c;
+    }
+    std::string out = std::string(3 - std::min<std::size_t>(3, battery.size()), '0') + battery + part["lid"];
+    for (const char* tag : {"goal", "heard", "imu", "mot", "odo", "see"}) if (part.contains(tag)) out += '[' + std::string(tag) + ']' + part[tag];
+    if (history) for (const char* tag : {"was", "past", "did"}) if (part.contains(tag)) out += '[' + std::string(tag) + ']' + part[tag];
+    return out + input.substr(gt);
+}
 
 inline std::string arrange(const std::string& input, History history) {
     if (history == History::full) return input;
+    if (history == History::fixed || history == History::fixed_none) return arrange_fixed(input, history == History::fixed);
     const std::size_t goal = input.find("[goal]"), gt = input.find('>');
     if (goal == std::string::npos || gt == std::string::npos || goal > gt) return input;
     const std::string past = history == History::last ? input.substr(0, goal) : "";
@@ -28,7 +56,9 @@ inline History history_named(const std::string& name) {
     if (name == "full") return History::full;
     if (name == "last") return History::last;
     if (name == "none") return History::none;
-    throw std::invalid_argument("history must be full, last or none");
+    if (name == "fixed") return History::fixed;
+    if (name == "fixed_none") return History::fixed_none;
+    throw std::invalid_argument("history must be full, last, none, fixed or fixed_none");
 }
 
 class CachedGPT {

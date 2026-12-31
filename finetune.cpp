@@ -1,21 +1,27 @@
-// finetune.cpp - teaches the story GPT to drive: reads robot lines, learns to write the part after '>'.
-//   ./finetune --base weights.bin --out robot_weights.bin
-//   ./finetune --base weights.bin --out robot_now.bin --history none    the baseline
+// finetune.cpp - teaches the GPT to drive: reads robot lines, learns to write the part after '>'.
+//   ./finetune --fresh --out new.bin                          from random weights
+//   ./finetune --base weights.bin --out new.bin               from other weights of the same size
+//   ./finetune --fresh --out new.bin --history fixed_none     the baseline, without history
+//   --seed 2             another random start and another order of the lines, to repeat a training (default 1)
+//   --action-weight 10   count the letters that pick the action (after do=, side= and goal=) and whether and what it says, 10 times; 1 = every letter equal
+//   --extra rich.txt     more lines to learn from; the held-out lines still come only from --data
 // Other options: --data robot.txt --turns 6000 --batch 8 --rate 0.0003 --threads N --check 500 --fresh
 #include "fast.hpp"
 
 #include <atomic>
 #include <chrono>
+#include <map>
 #include <numeric>
 #include <thread>
 
 namespace {
 
 struct Options {
-    std::string base = "weights.bin", data = "robot.txt", out = "robot_weights.bin";
-    std::size_t turns = 6000, batch = 8, check = 500, threads = std::max(1u, std::thread::hardware_concurrency());
+    std::string base = "weights.bin", data = "robot.txt", out = "robot_weights.bin", extra;
+    std::size_t turns = 6000, batch = 8, check = 500, action_weight = 1, threads = std::max(1u, std::thread::hardware_concurrency());
     double rate = 0.0003;
-    std::string history = "last"; // see History in fast.hpp
+    unsigned seed = 1;
+    std::string history = "fixed"; // see History in fast.hpp
     bool fresh = false;
 };
 
@@ -35,12 +41,18 @@ Options read_options(int argc, char** argv) {
         else if (key == "--batch") o.batch = std::stoul(value);
         else if (key == "--check") o.check = std::stoul(value);
         else if (key == "--threads") o.threads = std::stoul(value);
+        else if (key == "--action-weight") o.action_weight = std::stoul(value);
+        else if (key == "--seed") o.seed = static_cast<unsigned>(std::stoul(value));
+        else if (key == "--extra") o.extra = value;
         else if (key == "--rate") o.rate = std::stod(value);
         else throw std::invalid_argument("unknown option: " + key);
     }
-    if (o.turns == 0 || o.batch == 0 || o.check == 0 || o.threads == 0) throw std::invalid_argument("turns, batch, check and threads must be at least 1");
+    if (o.turns == 0 || o.batch == 0 || o.check == 0 || o.threads == 0 || o.action_weight == 0) throw std::invalid_argument("turns, batch, check, threads and action-weight must be at least 1");
     return o;
 }
+
+// The part of an answer that says what to do: "[nav] do=avoid side=l"
+std::string action(const std::string& answer) { return answer.substr(0, answer.find(" spd=")); }
 
 struct Example {
     std::string input, answer;
@@ -49,9 +61,9 @@ struct Example {
     std::vector<std::size_t> targets; // those letters
 };
 
-std::vector<Example> read_examples(const Options& o, const std::string& vocab) {
-    std::ifstream in(o.data);
-    if (!in) throw std::runtime_error("could not open " + o.data);
+std::vector<Example> read_examples(const std::string& path, const Options& o, const std::string& vocab) {
+    std::ifstream in(path);
+    if (!in) throw std::runtime_error("could not open " + path);
     const History history = history_named(o.history);
     std::vector<Example> examples;
     for (std::string line; std::getline(in, line);) {
@@ -64,9 +76,23 @@ std::vector<Example> read_examples(const Options& o, const std::string& vocab) {
             e.rows.push_back(i - 1); // row i-1 predicts letter i
             e.targets.push_back(all[i]);
         }
+        // Repeating a row counts it again in the average, so the action weighs more and cross_entropy stays as it is.
+        const auto count_again = [&](std::size_t decides) {
+            for (std::size_t n = 1; n < o.action_weight; n++) {
+                e.rows.push_back(e.rows[decides]);
+                e.targets.push_back(e.targets[decides]);
+            }
+        };
+        for (const std::string_view key : {"do=", " side=", " goal="}) { // the letter right after it is the choice
+            const std::size_t found = e.answer.find(key);
+            if (found != std::string::npos) count_again(found + key.size());
+        }
+        count_again(e.answer.find(" [") + 2); // [say] or [end]
+        const std::size_t say = e.answer.find("[say] ");
+        if (say != std::string::npos) count_again(say + 6); // the first letter of the phrase
         examples.push_back(std::move(e));
     }
-    if (examples.size() < 10) throw std::runtime_error("not enough lines in " + o.data);
+    if (examples.size() < 10) throw std::runtime_error("not enough lines in " + path);
     return examples;
 }
 
@@ -94,7 +120,6 @@ Score check(const GPT& gpt, const std::vector<const Example*>& examples, const O
     share_work(examples.size(), o.threads, [&](std::size_t w, std::size_t i) {
         const Example& e = *examples[i];
         const std::string said = answerers[w](e.input);
-        const auto action = [](const std::string& s) { return s.substr(0, s.find(" spd=")); };
         scores[i] = {answer_loss(gpt, e).node->data[0], said == e.answer ? 1.0 : 0.0, action(said) == action(e.answer) ? 1.0 : 0.0};
     });
     Score sum;
@@ -105,7 +130,7 @@ Score check(const GPT& gpt, const std::vector<const Example*>& examples, const O
 
 int run(const Options& o) {
     const std::string vocab = robot_vocab();
-    const std::vector<Example> examples = read_examples(o, vocab);
+    const std::vector<Example> examples = read_examples(o.data, o, vocab);
 
     // The last 10% is held out as one block: neighbouring lines come from the same run and look alike,
     // so picking lines at random would leak the answers.
@@ -114,7 +139,12 @@ int run(const Options& o) {
     const std::size_t jump = std::max<std::size_t>(1, (examples.size() - cut) / 400);
     for (std::size_t i = cut; i < examples.size(); i += jump) held_out.push_back(&examples[i]);
 
-    std::mt19937 rng(1);
+    std::vector<const Example*> learn;
+    for (std::size_t i = 0; i < cut; i++) learn.push_back(&examples[i]);
+    const std::vector<Example> extra = o.extra.empty() ? std::vector<Example>{} : read_examples(o.extra, o, vocab);
+    for (const Example& e : extra) learn.push_back(&e);
+
+    std::mt19937 rng(o.seed);
     GPT gpt(vocab.size(), MAX_LENGTH, SIZE, BLOCKS);
     const std::vector<Tensor> params = gpt.params();
     if (o.fresh) {
@@ -132,14 +162,14 @@ int run(const Options& o) {
         copies_params.push_back(copies.back().params());
     }
 
-    std::printf("%zu lines to learn from, %zu held out (%zu checked), history: %s, %zu threads\n", cut, examples.size() - cut, held_out.size(),
+    std::printf("%zu lines to learn from, %zu held out (%zu checked), history: %s, %zu threads\n", learn.size(), examples.size() - cut, held_out.size(),
                 o.history.c_str(), o.threads);
     std::printf("%6s %8s %10s %12s %12s %8s\n", "turn", "minutes", "train", "held-out", "same action", "all same");
 
     Adam adam(params, o.rate);
-    std::vector<std::size_t> order(cut);
+    std::vector<std::size_t> order(learn.size());
     std::iota(order.begin(), order.end(), 0);
-    std::size_t at = cut; // shuffle before the first turn
+    std::size_t at = order.size(); // shuffle before the first turn
     double best = std::numeric_limits<double>::infinity(), train = 0.0;
     std::size_t since = 0;
     const auto start = std::chrono::steady_clock::now();
@@ -159,8 +189,8 @@ int run(const Options& o) {
 
         std::vector<const Example*> batch;
         while (batch.size() < o.batch) {
-            if (at == cut) { std::shuffle(order.begin(), order.end(), rng); at = 0; }
-            batch.push_back(&examples[order[at++]]);
+            if (at == order.size()) { std::shuffle(order.begin(), order.end(), rng); at = 0; }
+            batch.push_back(learn[order[at++]]);
         }
         std::vector<double> losses(o.batch);
         share_work(o.batch, o.threads, [&](std::size_t, std::size_t i) {
@@ -184,6 +214,21 @@ int run(const Options& o) {
         adam.step(params);
     }
     std::printf("best held-out loss %.4f, saved in %s\n", best, o.out.c_str());
+
+    // The saved weights, action by action: an average hides an action the model never picks.
+    load(params, o.out);
+    std::map<std::string, std::pair<int, int>> seen; // action -> times wanted, times right
+    std::vector<Answerer> answerers(std::min(o.threads, held_out.size()), Answerer(gpt, History::full));
+    std::vector<std::string> said(held_out.size());
+    share_work(held_out.size(), o.threads, [&](std::size_t w, std::size_t i) { said[i] = answerers[w](held_out[i]->input); });
+    for (std::size_t i = 0; i < held_out.size(); i++) {
+        const std::string wanted = action(held_out[i]->answer);
+        const std::size_t start = wanted.find("do=") + 3;
+        auto& [times, right] = seen[wanted.substr(start, wanted.find(' ', start) - start)];
+        times++;
+        right += action(said[i]) == wanted;
+    }
+    for (const auto& [name, counts] : seen) std::printf("  %-8s right %3d of %3d\n", name.c_str(), counts.second, counts.first);
     return 0;
 }
 

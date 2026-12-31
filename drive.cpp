@@ -1,7 +1,9 @@
 // drive.cpp - the GPT drives the simulator.
-//   ./drive --weights robot_weights.bin                       all 14 scenarios, 50 runs each
-//   ./drive --weights robot_now.bin --history none            the baseline, on the same rooms
-//   ./drive --weights robot_weights.bin --ask "[goal] ... >"  one answer
+//   ./drive                                                  robot.bin in all 14 scenarios, 50 runs each
+//   ./drive --weights new.bin --history fixed_none           another model, on the same rooms
+//   ./drive --ask "[goal] ... >"                             one answer
+//   --trained                                                only the 10 scenarios it was trained on: use this while improving
+//                                                            the model, so the 4 new ones stay a fair final test
 // Other options: --runs 50 --seed 1000000 --threads N
 #include "fast.hpp"
 
@@ -12,11 +14,12 @@
 namespace {
 
 struct Options {
-    std::string weights = "robot_weights.bin", ask;
+    std::string weights = "robot.bin", ask;
     int runs = 50;
     std::uint64_t seed = 1000000;
     std::size_t threads = std::max(1u, std::thread::hardware_concurrency());
-    std::string history = "last"; // must match the training
+    bool trained = false;
+    std::string history = "fixed"; // must match the training
 };
 
 Options read_options(int argc, char** argv) {
@@ -24,6 +27,7 @@ Options read_options(int argc, char** argv) {
     const std::vector<std::string> args(argv + 1, argv + argc);
     for (std::size_t i = 0; i < args.size(); i++) {
         const std::string& key = args[i];
+        if (key == "--trained") { o.trained = true; continue; }
         if (i + 1 >= args.size()) throw std::invalid_argument("missing value or unknown option: " + key);
         const std::string& value = args[++i];
         if (key == "--weights") o.weights = value;
@@ -47,7 +51,7 @@ int run(const Options& o) {
         return 0;
     }
     std::printf("%s, history: %s, %zu threads\n", o.weights.c_str(), o.history.c_str(), o.threads);
-    if (o.threads == 1) {
+    if (o.threads == 1 && !o.trained) {
         Answerer decide(gpt, history);
         sim::evaluate([&](const std::string& in) { return decide(in); }, o.runs, o.seed);
         return 0;
@@ -63,6 +67,7 @@ int run(const Options& o) {
             workers.emplace_back([&] {
                 Answerer decide(gpt, history);
                 for (std::size_t j; (j = next++) < jobs;) {
+                    if (o.trained && !sim::SCENARIOS[j / per].in_training) continue;
                     rows[j] = sim::run_scenario(sim::SCENARIOS[j / per], [&](const std::string& in, const sim::Episode&) { return decide(in); }, 1,
                                                 o.seed + (j % per) * 7919);
                 }
@@ -79,6 +84,7 @@ int run(const Options& o) {
                 "time_s", "badtxt", "badgoal", "ms/dec");
     sim::Row trained{"ALL TRAINED", 0, {}, 0, 0, 0}, fresh{"ALL NEW", 0, {}, 0, 0, 0}, all{"ALL", 0, {}, 0, 0, 0};
     for (std::size_t s = 0; s < sim::SCENARIOS.size(); s++) {
+        if (o.trained && !sim::SCENARIOS[s].in_training) continue;
         sim::Row row{std::string(sim::SCENARIOS[s].name), 0, {}, 0, 0, 0};
         for (std::size_t k = 0; k < per; k++) add(row, rows[s * per + k]);
         sim::print_row(row);
@@ -86,6 +92,7 @@ int run(const Options& o) {
         add(all, row);
     }
     sim::print_row(trained);
+    if (o.trained) return 0;
     sim::print_row(fresh);
     sim::print_row(all);
     return 0;

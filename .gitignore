@@ -1,6 +1,23 @@
-*.bin
-*.bin.tmp
-*.log
+# build outputs
 /test
 /finetune
 /drive
+/sim
+/speed
+*.o
+
+# weights, except the trained model
+*.bin
+*.bin.tmp
+!/robot.bin
+
+# logs and generated training lines
+*.log
+*.log.part
+/rich*.txt
+*.csv
+
+# local leftovers
+/.v1/
+*.bak*
+*:Zone.Identifier

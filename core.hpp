@@ -1,4 +1,4 @@
-// core.hpp - Joshua's tensor.cpp without its two mains.
+// core.hpp - the engine: tensor.cpp from gpt-from-scratch-cpp without its two mains.
 // Only the MATMUL case of backward_step is different (marked CHANGED): same result, faster.
 #pragma once
 #include <iostream>

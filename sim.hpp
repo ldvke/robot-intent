@@ -1116,7 +1116,11 @@ private:
             bearing = wrap(bearing + best);
         }
         heading_target_ = wrap(heading_ + bearing);
-        if (std::abs(bearing) > 0.8) return {0, heading_target_}; // turn on the spot first
+        if (std::abs(bearing) > 0.8) { // turn on the spot first
+            if (now_ < turn_until_) heading_target_ = wrap(heading_ + turn_dir_ * 1.0);
+            return {0, heading_target_};
+        }
+        turn_until_ = -1;
         v *= std::cos(bearing);
         // Lidar: always able to brake (1.0 m/s^2) before the nearest thing in the way.
         const double free = std::min(clearance(scan_, 0), clearance(scan_, bearing / 2));
@@ -1126,6 +1130,8 @@ private:
             if (s.type == 'p' && s.dist < 1.5) v = std::min(v, SPEED_VALUE[idx(Speed::slow)]);
         return {v < 0.03 ? 0 : v, heading_target_};
     }
+
+    bool heading_target_moves_left() const { return wrap(heading_target_ - heading_) > 0; }
 
     void drive() {
         target_ = steer();
@@ -1141,7 +1147,13 @@ private:
             if (kind == patch_wet && std::abs(v) > 0.45) { slip_ = true; return v * 0.6; }
             return v;
         };
-        const double l = wheel(left_, e.left, 1, stall_left_), r = wheel(right_, e.right, -1, stall_right_);
+        double l = wheel(left_, e.left, 1, stall_left_), r = wheel(right_, e.right, -1, stall_right_);
+        // A wheel stuck on sticky floor turns "turn on the spot" into rolling backwards. With something close behind,
+        // stop and turn the other way round instead: then the stuck wheel is the one that goes backwards, and it can.
+        if (l + r < 0 && clearance(scan_, PI) < 0.15) {
+            if (target_.speed == 0 && now_ > turn_until_) { turn_dir_ = heading_target_moves_left() ? -1 : 1; turn_until_ = now_ + 6; }
+            l = r = left_ = right_ = 0;
+        }
         const double v = (l + r) / 2;
         const Vec next = pos_ + unit(heading_) * (v * DT);
         heading_ = wrap(heading_ + (r - l) / WHEEL_BASE * DT);
@@ -1245,6 +1257,7 @@ private:
     double heading_ = 0, heading_target_ = 0, back_heading_ = 0, left_ = 0, right_ = 0, now_ = 0;
     double battery_ = 100, drain_ = 0.03, dark_from_ = 1e9, dark_to_ = 1e9;
     double stall_left_ = 0, stall_right_ = 0, heard_goal_until_ = -1, stop_check_ = -1;
+    double turn_until_ = -1; int turn_dir_ = 0; // see drive()
     double last_contact_ = -10, replan_after_ = 0, mark_time_ = 0, trouble_at_ = -1;
     int drop_ = 0;
     bool hit_ = false, slip_ = false, was_blocked_ = false, was_near_ = false, done_ = false;
